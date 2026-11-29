@@ -311,7 +311,7 @@ def container_details(container):
     if not isinstance(container, str) or not ID_RE.fullmatch(container):
         raise ValueError()
     deadline = time.monotonic() + TIMEOUT
-    strings = {"id": ".Id", "name": ".Name", "image": ".Config.Image", "image_id": ".Image",
+    strings = {"id": ".ID", "name": ".Name", "image": ".Config.Image", "image_id": ".Image",
                "state": ".State.Status", "started_at": ".State.StartedAt", "finished_at": ".State.FinishedAt"}
     integers = {"restart_count": ".RestartCount", "exit_code": ".State.ExitCode"}
     template = docker_object({

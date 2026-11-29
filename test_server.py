@@ -130,6 +130,7 @@ fi
                 values = networks
             elif command == ("container", "inspect"):
                 self.assertEqual(args[-2:], ["--", "outside"])
+                self.assertIn("{{json .ID}}", template)
                 values = [detail]
             elif command == ("image", "inspect"):
                 self.assertEqual(args[-2:], ["--", image_id])
