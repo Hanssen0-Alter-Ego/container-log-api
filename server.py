@@ -349,12 +349,62 @@ def container_details(container):
             pass  # Container state is still useful if its image metadata is unavailable.
     return row
 
-def inventory_query(query):
+def inventory_query(query, allowed=("limit", "offset")):
     fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
-    if set(fields) - {"limit", "offset"} or any(
+    if set(fields) - set(allowed) or any(
             len(values) != 1 or not re.fullmatch(r"[0-9]{1,7}", values[0]) for values in fields.values()):
         raise ValueError()
     return {key: int(values[0]) for key, values in fields.items()}
+
+EVENT_ACTIONS = ("create", "start", "stop", "die", "restart", "oom", "kill", "destroy")
+EVENT_FIELDS = {
+    "action": "{{json .Action}}", "container_id": "{{json .Actor.ID}}",
+    "container_name": '{{json (index .Actor.Attributes "name")}}',
+    "exit_code": '{{json (index .Actor.Attributes "exitCode")}}',
+    "signal": '{{json (index .Actor.Attributes "signal")}}',
+    "time_nano": "{{json .TimeNano}}",
+}
+
+def container_events(container, args):
+    if not isinstance(container, str) or not ID_RE.fullmatch(container) or set(args) - {"since_seconds", "limit"}:
+        raise ValueError()
+    window, limit = args.get("since_seconds", 3600), args.get("limit", 100)
+    if type(window) is not int or not 1 <= window <= 86400 or type(limit) is not int or not 1 <= limit <= 200:
+        raise ValueError()
+
+    def timestamp(nano):
+        second, fraction = divmod(nano, 10**9)
+        return datetime.fromtimestamp(second, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{fraction:09d}Z"
+
+    end = time.time_ns()
+    start = end - window * 10**9
+
+    def unix(nano):
+        second, fraction = divmod(nano, 10**9)
+        return f"{second}.{fraction:09d}"
+
+    command = ["events", "--since", unix(start), "--until", unix(end), "--filter", "type=container",
+               "--filter", f"container={container}", "--format", docker_object(EVENT_FIELDS)]
+    for action in EVENT_ACTIONS:
+        command.extend(("--filter", f"event={action}"))
+    rows, count = collections.deque(maxlen=limit), 0
+    for row in projected_docker_rows(command, time.monotonic() + TIMEOUT):
+        if (not isinstance(row, dict) or set(row) != set(EVENT_FIELDS)
+                or not all(isinstance(row[field], str) for field in set(EVENT_FIELDS) - {"time_nano"})
+                or type(row["time_nano"]) is not int):
+            raise ReadError(502, "source_unavailable")
+        if row["action"] not in EVENT_ACTIONS or container not in (row["container_name"], row["container_id"]):
+            continue
+        nano = row.pop("time_nano")
+        if not start <= nano <= end:
+            continue
+        row["time"] = timestamp(nano)
+        for key in ("exit_code", "signal"):
+            row[key] = int(row[key]) if re.fullmatch(r"[0-9]{1,5}", row[key]) else None
+        rows.append(row)
+        count += 1
+    return {"events": list(rows), "window_start": timestamp(start), "window_end": timestamp(end),
+            "truncated": count > limit}
 
 def collect(rows, offset, limit, docker=False):
     result = []
@@ -412,6 +462,10 @@ INVENTORY_INPUT = {"limit": {"type": "integer", "minimum": 1, "maximum": 200, "d
                    "offset": {"type": "integer", "minimum": 0, "maximum": MAX_OFFSET, "default": 0}}
 
 MCP_TOOLS = [
+    ("list_container_events", "List recent lifecycle events for an exact container name or full ID. Not an audit log.",
+     {"container": {"type": "string", "minLength": 1, "maxLength": 128},
+      "since_seconds": {"type": "integer", "minimum": 1, "maximum": 86400, "default": 3600},
+      "limit": INVENTORY_INPUT["limit"]}, ["container"]),
     ("list_images", "List local Docker images, tags, image IDs and registry digests when available.", INVENTORY_INPUT, []),
     ("list_networks", "List Docker network names, IDs, drivers and scopes.", INVENTORY_INPUT, []),
     ("get_container_details", "Read a container's actual image ID and registry digests, restart count, health and network names.",
@@ -459,6 +513,10 @@ def mcp_dispatch(method, params, server):
             out = {"containers": list_containers(args.get("all", False))}
         elif name in ("list_images", "list_networks"):
             out = list_docker_objects(name.removeprefix("list_"), args)
+        elif name == "list_container_events":
+            if "container" not in args:
+                raise ValueError()
+            out = container_events(args["container"], {key: val for key, val in args.items() if key != "container"})
         elif name == "get_container_details":
             if set(args) != {"container"}:
                 raise ValueError()
@@ -625,6 +683,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {"containers": list_containers(query == "all=1")})
             if path in ("/v1/images", "/v1/networks"):
                 return self.respond(200, list_docker_objects(path.removeprefix("/v1/"), inventory_query(query)))
+            event_path = re.fullmatch(r"/v1/containers/([^/]+)/events", path)
+            if event_path:
+                return self.respond(200, container_events(event_path[1], inventory_query(query, ("limit", "since_seconds"))))
             if path.startswith("/v1/containers/"):
                 if query:
                     raise ValueError()

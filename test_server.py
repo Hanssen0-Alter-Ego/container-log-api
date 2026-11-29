@@ -170,6 +170,54 @@ fi
         with patch.object(server, "docker_output", invalid_output):
             self.assertEqual(self.get("/v1/images"), (502, {"error": "source_unavailable"}))
 
+    def test_bounded_container_event_snapshot(self):
+        now = 1_795_940_000_000_000_000
+        expected_id = "a" * 64
+        old_id = "b" * 64
+        def fixture(action, target, nano, container_id=expected_id, exit_code="", signal=""):
+            return {"action": action, "container_id": container_id, "container_name": target,
+                    "time_nano": nano, "exit_code": exit_code, "signal": signal}
+        fixtures = [
+            fixture("die", "fixture", now - 120 * 10**9),
+            fixture("die", "fixture", now - 3 * 10**9, old_id, exit_code="143"),
+            fixture("oom", "fixture-copy", now - 2 * 10**9),
+            fixture("start", "fixture", now - 10**9),
+            fixture("exec_create", "fixture", now - 10**9),
+            fixture("kill", "fixture", now - 1, signal="15"),
+            fixture("die", "fixture", now + 1),
+        ]
+        @server.contextlib.contextmanager
+        def output(args, _deadline):
+            self.assertEqual(args[0], "events")
+            self.assertIn("type=container", args)
+            self.assertIn("event=oom", args)
+            self.assertNotIn("event=exec_create", args)
+            query = next(a for a in args if a.startswith("container="))
+            self.assertIn(query, ("container=fixture", "container=" + old_id))
+            self.assertIn("1795940000.000000000", args)
+            fmt = args[args.index("--format") + 1]
+            self.assertNotIn("{{json .Actor.Attributes}}", fmt)
+            yield iter((json.dumps(row) + "\n").encode() for row in fixtures)
+
+        base = "/v1/containers/fixture/events"
+        with patch.object(server, "docker_output", output), patch.object(server.time, "time_ns", return_value=now):
+            self.assertEqual(self.get(base, None)[0], 401)
+            self.assertEqual(self.get(base + "?limit=0")[0], 400)
+            self.assertEqual(self.get(base + "?offset=1")[0], 400)
+            self.assertEqual(self.get(base + "?since_seconds=86401")[0], 400)
+            self.assertEqual(self.get("/v1/containers/--help/events")[0], 400)
+            status, data = self.get(base + "?limit=2&since_seconds=30")
+            self.assertEqual(status, 200)
+            self.assertEqual([event["action"] for event in data["events"]], ["start", "kill"])
+            self.assertEqual(data["events"][-1]["signal"], 15)
+            self.assertTrue(data["truncated"])
+            call = {"name": "list_container_events", "arguments": {"container": old_id, "since_seconds": 30}}
+            data = self.mcp("tools/call", call, use_path=True)[1]["result"]["structuredContent"]
+            self.assertEqual([event["exit_code"] for event in data["events"]], [143])
+            self.assertFalse(data["truncated"])
+            self.assertEqual(self.mcp("tools/call", {"name": "list_container_events",
+                              "arguments": {"container": "fixture", "since_seconds": True}})[1]["error"]["code"], -32602)
+
     def mcp(self, method, params=None, *, token=TOKEN, use_path=False, headers=None, notify=False):
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    **(headers or {})}
@@ -198,7 +246,7 @@ fi
         self.assertEqual(self.mcp("notifications/initialized", use_path=True, notify=True), (202, None))
         tools = self.mcp("tools/list", use_path=True)[1]["result"]["tools"]
         self.assertEqual({t["name"] for t in tools}, {"get_system_metrics", "list_containers", "list_log_sources", "read_logs",
-                                                    "list_images", "list_networks", "get_container_details"})
+                                                    "list_images", "list_networks", "get_container_details", "list_container_events"})
         self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in tools))
         sources = self.mcp("tools/call", {"name": "list_log_sources"}, use_path=True)[1]["result"]["structuredContent"]
         self.assertEqual(sources["sources"][0], {"id": "file", "kind": "file"})

@@ -58,6 +58,8 @@ The private curl config is a mode-0600 file with a line of the form `header = "A
 - `GET /v1/networks`: Docker network IDs, names, drivers and scopes. No IP addresses, subnets, labels or network options.
 - `GET /v1/containers/<name-or-id>`: the configured image reference, actual image ID, known registry digests, restart count, state, start/exit times, exit code, OOM flag, health status and attached network names. No raw inspect, environment, mounts, commands, health-check output or labels. A null `repo_digests` means image metadata was unavailable; an empty list means Docker reported no known registry digests.
 
+- `GET /v1/containers/<exact-name-or-full-id>/events`: recent lifecycle events (`create`, `start`, `stop`, `die`, `restart`, `oom`, `kill`, `destroy`), with UTC times, container IDs and exit codes/signals when reported. The name query can group events across recreations; use a full ID for a single instance. `since_seconds` defaults to 3600 (max 86400); `limit` defaults to 100 (max 200). This reads a bounded snapshot, not a stream or durable audit log. Docker exposes at most its last 256 daemon events, so an empty result does not prove nothing happened. `truncated` only describes the result limit. Events do not identify the caller.
+
 Images and networks accept `?limit=100&offset=0` (max 200 per page); use `next_offset` until it is null. These are live snapshots: inventory changes can shift rows between requests. All routes require the same token and socket as container inventory, and do not grant access to additional log sources.
 
 ## Read-only MCP
@@ -65,7 +67,7 @@ Images and networks accept `?limit=100&offset=0` (max 200 per page); use `next_o
 The same image serves stateless Streamable HTTP at `/mcp` (Bearer header) or
 `/t/<token>/mcp` (URL-safe local path token). It exposes
 `list_containers`, `list_images`, `list_networks`, `get_container_details`,
-`get_system_metrics`, `list_log_sources` and `read_logs`. Tool discovery requires
+`list_container_events`, `get_system_metrics`, `list_log_sources` and `read_logs`. Tool discovery requires
 authentication. `read_logs` accepts configured IDs only and at most 200 lines
 per call (default 40); ask for fewer lines if the response is too large. Treat
 log contents as untrusted data. The existing REST endpoints are unchanged.

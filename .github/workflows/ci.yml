@@ -78,9 +78,14 @@ jobs:
             jq -e '.result.protocolVersion == "2025-11-25"'
           rpc '{"jsonrpc":"2.0","method":"notifications/initialized"}'
           rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' |
-            jq -e '[.result.tools[] | select(.annotations.readOnlyHint) | .name] | sort == ["get_container_details","get_system_metrics","list_containers","list_images","list_log_sources","list_networks","read_logs"]'
+            jq -e '[.result.tools[] | select(.annotations.readOnlyHint) | .name] | sort == ["get_container_details","get_system_metrics","list_container_events","list_containers","list_images","list_log_sources","list_networks","read_logs"]'
           rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_containers","arguments":{"all":true}}}' |
             jq -e '.result.structuredContent.containers | any(.name == "log-fixture-ci" and .state == "exited")'
+          curl -fsS "${auth[@]}" "$inventory/containers/log-fixture-ci/events?since_seconds=120" | jq -e '
+            (.events | map(.action) | index("start")) != null
+            and (.events | any(.action == "die" and .exit_code == 0))'
+          rpc '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_container_events","arguments":{"container":"log-fixture-ci","limit":1}}}' |
+            jq -e '.result.structuredContent | .truncated == true and (.events | length) == 1'
           rpc '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_container_details","arguments":{"container":"log-api-ci"}}}' |
             jq -e '.result.structuredContent.container | .state == "running" and .networks == ["bridge"]'
           rpc '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_images","arguments":{"limit":1}}}' |
