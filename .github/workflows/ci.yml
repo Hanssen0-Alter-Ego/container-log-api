@@ -59,6 +59,16 @@ jobs:
             and (.containers | all(.name != "log-fixture-ci"))'
           curl -fsS "http://127.0.0.1:18085/t/$token/v1/containers?all=1" |
             jq -e '.containers | any(.name == "log-fixture-ci" and .state == "exited")'
+          inventory=http://127.0.0.1:18085/v1
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$inventory/images")" = 401
+          curl -fsS "${auth[@]}" "$inventory/images?limit=200" | jq -e '
+            .images | any(.repository == "container-log-api" and .tag == "ci" and (.id | length) >= 64)'
+          curl -fsS "${auth[@]}" "$inventory/networks" | jq -e '
+            .networks | any(.name == "bridge" and .driver == "bridge" and .scope == "local")'
+          fixture_image=$(docker container inspect --format '{{.Image}}' log-fixture-ci)
+          curl -fsS "${auth[@]}" "$inventory/containers/log-fixture-ci" | jq -e --arg id "$fixture_image" '
+            .container | .image_id == $id and .state == "exited" and .exit_code == 0 and .oom_killed == false
+            and .restart_count == 0 and .health == null and (.repo_digests | type) == "array"'
           mcp="http://127.0.0.1:18085/t/$token/mcp"
           rpc() {
             curl -fsS -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
@@ -68,9 +78,15 @@ jobs:
             jq -e '.result.protocolVersion == "2025-11-25"'
           rpc '{"jsonrpc":"2.0","method":"notifications/initialized"}'
           rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' |
-            jq -e '[.result.tools[] | select(.annotations.readOnlyHint) | .name] | sort == ["get_system_metrics","list_containers","list_log_sources","read_logs"]'
+            jq -e '[.result.tools[] | select(.annotations.readOnlyHint) | .name] | sort == ["get_container_details","get_system_metrics","list_containers","list_images","list_log_sources","list_networks","read_logs"]'
           rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_containers","arguments":{"all":true}}}' |
             jq -e '.result.structuredContent.containers | any(.name == "log-fixture-ci" and .state == "exited")'
+          rpc '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_container_details","arguments":{"container":"log-api-ci"}}}' |
+            jq -e '.result.structuredContent.container | .state == "running" and .networks == ["bridge"]'
+          rpc '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_images","arguments":{"limit":1}}}' |
+            jq -e '.result.structuredContent | (.images | length) == 1 and .next_offset == 1'
+          rpc '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_networks","arguments":{"limit":1}}}' |
+            jq -e '.result.structuredContent | (.networks | length) == 1 and .next_offset == 1'
           rpc '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_system_metrics"}}' |
             jq -e '.result.structuredContent | .scope == "procfs_visible_to_container" and .memory.total_bytes > 0 and .swap.total_bytes >= 0'
           rpc '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_logs","arguments":{"source_id":"file","limit":1}}}' |

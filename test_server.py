@@ -103,6 +103,72 @@ fi
             cli.write_text("#!/bin/sh\nprintf 'secret Docker error\\n' >&2\nexit 1\n")
             self.assertEqual(self.get("/v1/containers"), (502, {"error": "source_unavailable"}))
 
+    def test_docker_inventory_and_container_details(self):
+        image_id = "sha256:" + "a" * 64
+        digest = "registry.example/app@sha256:" + "b" * 64
+        image = {"id": image_id, "repository": "registry.example/app", "tag": "latest",
+                 "digest": digest.split("@")[1], "size": "7MB", "created_at": "2026-11-29"}
+        networks = [{"id": "abc", "name": "bridge", "driver": "bridge", "scope": "local"},
+                    {"id": "def", "name": "peer", "driver": "bridge", "scope": "local"}]
+        detail = {"id": "abc", "name": "/outside", "image": "registry.example/app:latest",
+                  "image_id": image_id, "state": "exited", "started_at": "2026-11-29T08:00:00Z",
+                  "finished_at": "2026-11-29T08:02:00Z", "restart_count": 3,
+                  "exit_code": 137, "oom_killed": True, "health": None, "networks": ["bridge", "peer"]}
+        calls = []
+
+        @server.contextlib.contextmanager
+        def output(args, _deadline):
+            calls.append(args)
+            command, template = tuple(args[:2]), args[args.index("--format") + 1]
+            for forbidden in (".Env", ".Labels", ".Mounts", ".Health.Log", ".IPAddress"):
+                self.assertNotIn(forbidden, template)
+            if command == ("image", "ls"):
+                self.assertIn("--digests", args)
+                self.assertIn("--no-trunc", args)
+                values = [image]
+            elif command == ("network", "ls"):
+                values = networks
+            elif command == ("container", "inspect"):
+                self.assertEqual(args[-2:], ["--", "outside"])
+                values = [detail]
+            elif command == ("image", "inspect"):
+                self.assertEqual(args[-2:], ["--", image_id])
+                self.assertEqual(template, "{{json .RepoDigests}}")
+                values = [[digest]]
+            else:
+                self.fail(command)
+            yield iter((json.dumps(value) + "\n").encode() for value in values)
+
+        with patch.object(server, "docker_output", output):
+            for path in ("/v1/images", "/v1/networks", "/v1/containers/outside"):
+                self.assertEqual(self.get(path, None)[0], 401)
+            self.assertEqual(self.mcp("tools/call", {"name": "get_container_details",
+                "arguments": {"container": "outside"}}, token=None)[0], 401)
+            self.assertEqual(calls, [])
+            self.assertEqual(self.get("/v1/images"), (200, {"images": [image], "next_offset": None}))
+            self.assertEqual(self.get("/v1/networks?limit=1")[1], {"networks": networks[:1], "next_offset": 1})
+            self.assertEqual(self.get("/v1/networks?limit=1&offset=1")[1],
+                             {"networks": networks[1:], "next_offset": None})
+            call = {"name": "get_container_details", "arguments": {"container": "outside"}}
+            expected = {"container": {**detail, "name": "outside", "repo_digests": [digest]}}
+            self.assertEqual(self.mcp("tools/call", call, use_path=True)[1]["result"]["structuredContent"], expected)
+            self.assertEqual(self.get("/v1/containers/outside"), (200, expected))
+            for path in ("/v1/containers/--size", "/v1/containers/outside?format=raw",
+                         "/v1/networks?limit=201", "/v1/images?offset=1&offset=2"):
+                self.assertEqual(self.get(path)[0], 400)
+            for name, args in (("list_images", {"offset": -1}), ("list_networks", {"limit": True}),
+                               ("get_container_details", {"container": "--help"}),
+                               ("get_container_details", {"container": "outside", "format": "raw"})):
+                self.assertEqual(self.mcp("tools/call", {"name": name, "arguments": args})[1]["error"]["code"], -32602)
+            self.assertEqual(self.get("/v1/sources/outside/lines")[0], 404)
+
+        @server.contextlib.contextmanager
+        def invalid_output(*_):
+            yield iter([b'{"private":"do not echo"}\n'])
+
+        with patch.object(server, "docker_output", invalid_output):
+            self.assertEqual(self.get("/v1/images"), (502, {"error": "source_unavailable"}))
+
     def mcp(self, method, params=None, *, token=TOKEN, use_path=False, headers=None, notify=False):
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    **(headers or {})}
@@ -130,7 +196,8 @@ fi
         self.assertEqual((status, init["id"], init["result"]["protocolVersion"]), (200, 7, "2025-06-18"))
         self.assertEqual(self.mcp("notifications/initialized", use_path=True, notify=True), (202, None))
         tools = self.mcp("tools/list", use_path=True)[1]["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"get_system_metrics", "list_containers", "list_log_sources", "read_logs"})
+        self.assertEqual({t["name"] for t in tools}, {"get_system_metrics", "list_containers", "list_log_sources", "read_logs",
+                                                    "list_images", "list_networks", "get_container_details"})
         self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in tools))
         sources = self.mcp("tools/call", {"name": "list_log_sources"}, use_path=True)[1]["result"]["structuredContent"]
         self.assertEqual(sources["sources"][0], {"id": "file", "kind": "file"})

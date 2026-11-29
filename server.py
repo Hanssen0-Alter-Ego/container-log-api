@@ -264,6 +264,98 @@ def list_containers(include_stopped):
         raise ReadError(502, "source_unavailable") from None
     return containers
 
+def docker_object(fields):
+    # Only the field expressions in this module are ever used as templates.
+    return "{" + ",".join(json.dumps(key) + ":" + expr for key, expr in fields.items()) + "}"
+
+def projected_docker_rows(args, deadline):
+    total = 0
+    try:
+        with docker_output(args, deadline) as chunks:
+            for line in whole_lines(chunks, deadline):
+                total += len(line) + 1
+                if total > MAX_OUTPUT:
+                    raise distance_too_large()
+                yield json.loads(line)
+    except (OSError, ValueError):
+        raise ReadError(502, "source_unavailable") from None
+
+def list_docker_objects(kind, args):
+    if set(args) - {"limit", "offset"}:
+        raise ValueError()
+    limit, offset = args.get("limit", 100), args.get("offset", 0)
+    if (type(limit) is not int or not 1 <= limit <= 200
+            or type(offset) is not int or not 0 <= offset <= MAX_OFFSET):
+        raise ValueError()
+    if kind == "images":
+        command = ["image", "ls", "--digests", "--no-trunc"]
+        fields = {"id": ".ID", "repository": ".Repository", "tag": ".Tag",
+                  "digest": ".Digest", "size": ".Size", "created_at": ".CreatedAt"}
+    else:
+        command = ["network", "ls", "--no-trunc"]
+        fields = {"id": ".ID", "name": ".Name", "driver": ".Driver", "scope": ".Scope"}
+    template = docker_object({key: "{{json " + attr + "}}" for key, attr in fields.items()})
+    rows, more = [], False
+    for at, row in enumerate(projected_docker_rows(
+            [*command, "--format", template], time.monotonic() + TIMEOUT)):
+        if (not isinstance(row, dict) or set(row) != set(fields)
+                or not all(isinstance(value, str) for value in row.values())):
+            raise ReadError(502, "source_unavailable")
+        if at >= offset + limit:
+            more = True
+        elif at >= offset:
+            rows.append(row)
+    return {kind: rows, "next_offset": offset + len(rows) if more else None}
+
+def container_details(container):
+    if not isinstance(container, str) or not ID_RE.fullmatch(container):
+        raise ValueError()
+    deadline = time.monotonic() + TIMEOUT
+    strings = {"id": ".Id", "name": ".Name", "image": ".Config.Image", "image_id": ".Image",
+               "state": ".State.Status", "started_at": ".State.StartedAt", "finished_at": ".State.FinishedAt"}
+    integers = {"restart_count": ".RestartCount", "exit_code": ".State.ExitCode"}
+    template = docker_object({
+        **{key: "{{json " + attr + "}}" for key, attr in (strings | integers).items()},
+        "oom_killed": "{{json .State.OOMKilled}}",
+        "health": "{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}",
+        "networks": '[{{ $sep := "" }}{{range $name, $net := .NetworkSettings.Networks}}'
+                    '{{$sep}}{{json $name}}{{$sep = ","}}{{end}}]',
+    })
+    rows = list(projected_docker_rows(["container", "inspect", "--format", template, "--", container], deadline))
+    if len(rows) != 1 or not isinstance(rows[0], dict):
+        raise ReadError(502, "source_unavailable")
+    row = rows[0]
+    if (set(row) != set(strings) | set(integers) | {"oom_killed", "health", "networks"}
+            or not all(isinstance(row[key], str) for key in strings)
+            or not all(type(row[key]) is int for key in integers)
+            or type(row["oom_killed"]) is not bool
+            or (row["health"] is not None and not isinstance(row["health"], str))
+            or not isinstance(row["networks"], list)
+            or not all(isinstance(name, str) for name in row["networks"])):
+        raise ReadError(502, "source_unavailable")
+    row["name"] = row["name"].removeprefix("/")
+    row["repo_digests"] = None
+    # Use the exact image that the container was created with, not its mutable tag.
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", row["image_id"]):
+        try:
+            metadata = list(projected_docker_rows(
+                ["image", "inspect", "--format", "{{json .RepoDigests}}", "--", row["image_id"]], deadline))
+            if metadata == [None]:
+                row["repo_digests"] = []
+            elif (len(metadata) == 1 and isinstance(metadata[0], list)
+                  and all(isinstance(value, str) for value in metadata[0])):
+                row["repo_digests"] = metadata[0]
+        except ReadError:
+            pass  # Container state is still useful if its image metadata is unavailable.
+    return row
+
+def inventory_query(query):
+    fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+    if set(fields) - {"limit", "offset"} or any(
+            len(values) != 1 or not re.fullmatch(r"[0-9]{1,7}", values[0]) for values in fields.values()):
+        raise ValueError()
+    return {key: int(values[0]) for key, values in fields.items()}
+
 def collect(rows, offset, limit, docker=False):
     result = []
     output_bytes = 0
@@ -316,7 +408,14 @@ def read_source(source, mode, offset, limit):
 def describe_sources(sources):
     return [{"id": sid, "kind": spec[0]} for sid, spec in sources.items()]
 
+INVENTORY_INPUT = {"limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100},
+                   "offset": {"type": "integer", "minimum": 0, "maximum": MAX_OFFSET, "default": 0}}
+
 MCP_TOOLS = [
+    ("list_images", "List local Docker images, tags, image IDs and registry digests when available.", INVENTORY_INPUT, []),
+    ("list_networks", "List Docker network names, IDs, drivers and scopes.", INVENTORY_INPUT, []),
+    ("get_container_details", "Read a container's actual image ID and registry digests, restart count, health and network names.",
+     {"container": {"type": "string", "minLength": 1, "maxLength": 128}}, ["container"]),
     ("get_system_metrics", "Sample CPU, memory and swap visible to the container, with its cgroup v2 usage when available.", {}, []),
     ("list_containers", "List host Docker containers and port mappings. Does not grant log access.",
      {"all": {"type": "boolean", "default": False}}, []),
@@ -358,6 +457,12 @@ def mcp_dispatch(method, params, server):
             if set(args) - {"all"} or type(args.get("all", False)) is not bool:
                 raise ValueError()
             out = {"containers": list_containers(args.get("all", False))}
+        elif name in ("list_images", "list_networks"):
+            out = list_docker_objects(name.removeprefix("list_"), args)
+        elif name == "get_container_details":
+            if set(args) != {"container"}:
+                raise ValueError()
+            out = {"container": container_details(args["container"])}
         elif name == "list_log_sources":
             if args:
                 raise ValueError()
@@ -518,6 +623,12 @@ class Handler(BaseHTTPRequestHandler):
                 if query not in {"", "all=0", "all=1"}:
                     raise ValueError()
                 return self.respond(200, {"containers": list_containers(query == "all=1")})
+            if path in ("/v1/images", "/v1/networks"):
+                return self.respond(200, list_docker_objects(path.removeprefix("/v1/"), inventory_query(query)))
+            if path.startswith("/v1/containers/"):
+                if query:
+                    raise ValueError()
+                return self.respond(200, {"container": container_details(path.removeprefix("/v1/containers/"))})
             if path == "/v1/sources" and not query:
                 return self.respond(200, {"sources": describe_sources(self.server.sources)})
             match = re.fullmatch(r"/v1/sources/([a-zA-Z0-9_.-]+)/lines", path)

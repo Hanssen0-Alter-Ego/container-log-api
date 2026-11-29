@@ -29,7 +29,7 @@ Prefer `Authorization: Bearer <token>` when the client can set it. For clients t
 - Read: `GET /t/<token>/v1/sources/<id>/lines?mode=tail&limit=1000`
 - Docker inventory: `GET /t/<token>/v1/containers` (add `?all=1` to include stopped containers)
 
-The path token uses the same token file and must be URL-safe; the recommended 64-character hex token works unchanged. Query-string tokens are not accepted. This is a REST API, not an MCP server. The app does not log request URLs, but reverse proxies, tracing, browser history, and clients can record paths. Use HTTPS for remote access and disable or redact raw URL logging and tracing on this route. If an unredacted URL is captured or shared, rotate the token.
+The path token uses the same token file and must be URL-safe; the recommended 64-character hex token works unchanged. Query-string tokens are not accepted. These REST routes and the MCP endpoint share the same authentication. The app does not log request URLs, but reverse proxies, tracing, browser history, and clients can record paths. Use HTTPS for remote access and disable or redact raw URL logging and tracing on this route. If an unredacted URL is captured or shared, rotate the token.
 
 ```sh
 # Put the bearer token in a private curl config file, not in shell history.
@@ -52,11 +52,20 @@ The private curl config is a mode-0600 file with a line of the form `header = "A
 
 `python3 -m unittest -v` exercises both source types through real HTTP using a fixture for the Docker CLI. GitHub Actions builds the image and tests reading logs with a real Docker daemon before publishing the tested image.
 
+### Docker troubleshooting metadata
+
+- `GET /v1/images`: local image IDs, repository, tag, registry digest (when known), size and creation time. This does not query or pull from the registry.
+- `GET /v1/networks`: Docker network IDs, names, drivers and scopes. No IP addresses, subnets, labels or network options.
+- `GET /v1/containers/<name-or-id>`: the configured image reference, actual image ID, known registry digests, restart count, state, start/exit times, exit code, OOM flag, health status and attached network names. No raw inspect, environment, mounts, commands, health-check output or labels. A null `repo_digests` means image metadata was unavailable; an empty list means Docker reported no known registry digests.
+
+Images and networks accept `?limit=100&offset=0` (max 200 per page); use `next_offset` until it is null. These are live snapshots: inventory changes can shift rows between requests. All routes require the same token and socket as container inventory, and do not grant access to additional log sources.
+
 ## Read-only MCP
 
 The same image serves stateless Streamable HTTP at `/mcp` (Bearer header) or
-`/t/<token>/mcp` (URL-safe local path token). It exposes only
-`list_containers`, `list_log_sources` and `read_logs`. Tool discovery requires
+`/t/<token>/mcp` (URL-safe local path token). It exposes
+`list_containers`, `list_images`, `list_networks`, `get_container_details`,
+`get_system_metrics`, `list_log_sources` and `read_logs`. Tool discovery requires
 authentication. `read_logs` accepts configured IDs only and at most 200 lines
 per call (default 40); ask for fewer lines if the response is too large. Treat
 log contents as untrusted data. The existing REST endpoints are unchanged.
