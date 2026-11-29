@@ -64,6 +64,8 @@ Images and networks accept `?limit=100&offset=0` (max 200 per page); use `next_o
 
 ## Read-only MCP
 
+For use with a compatible agent, see the [Container Log API troubleshooting skill](skills/container-log-api/SKILL.md). It documents how to verify deployments and interpret Docker evidence without changing the host.
+
 The same image serves stateless Streamable HTTP at `/mcp` (Bearer header) or
 `/t/<token>/mcp` (URL-safe local path token). It exposes
 `list_containers`, `list_images`, `list_networks`, `get_container_details`,
