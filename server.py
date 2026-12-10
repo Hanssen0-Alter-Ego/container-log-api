@@ -1,10 +1,12 @@
 import collections
 import contextlib
 import hmac
+import http.client
 import json
 import os
 import re
 import selectors
+import socket
 import stat
 import subprocess
 import threading
@@ -12,7 +14,7 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 MAX_LIMIT = 1000
 MAX_OFFSET = 1_000_000
@@ -26,6 +28,10 @@ MCP_MAX_RESULT = 128 * 1024
 ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_.~-]{32,256}")
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+DOCKER_SOCKET = "/var/run/docker.sock"
+DIAGNOSTICS_MAX_BYTES = 512 * 1024
+DIAGNOSTICS_TIMEOUT = 4
+PROCESS_LIMIT_MAX = 100
 CONTAINER_FIELDS = ("id", "name", "image", "state", "status", "ports")
 CONTAINER_FORMAT = "{" + ",".join(
     f'"{field}":{{{{json .{attr}}}}}'
@@ -458,10 +464,121 @@ def read_source(source, mode, offset, limit):
 def describe_sources(sources):
     return [{"id": sid, "kind": spec[0]} for sid, spec in sources.items()]
 
+class DockerConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(DOCKER_SOCKET)
+
+def docker_diagnostic(sources, source_id, operation):
+    if not isinstance(source_id, str) or not ID_RE.fullmatch(source_id):
+        raise ValueError()
+    source = sources.get(source_id)
+    if source is None or source[0] != "docker":
+        raise ReadError(404, "docker_source_not_found")
+    suffix = {
+        "memory": "stats?stream=false&one-shot=true",
+        "processes": "top?" + urlencode({"ps_args": "-o pid,ppid,rss,comm"}),
+    }[operation]
+    deadline = time.monotonic() + DIAGNOSTICS_TIMEOUT
+    with contextlib.closing(DockerConnection("localhost", timeout=DIAGNOSTICS_TIMEOUT)) as conn:
+        try:
+            conn.request("GET", "/containers/" + quote(source[1], safe="") + "/" + suffix)
+            # Keep the socket reference even when HTTPConnection hands ownership to the response.
+            sock = conn.sock
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    raise ReadError(502, "docker_diagnostic_unavailable")
+                data = bytearray()
+                while not response.isclosed():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError()
+                    sock.settimeout(remaining)
+                    chunk = response.read1(min(BLOCK, DIAGNOSTICS_MAX_BYTES + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > DIAGNOSTICS_MAX_BYTES:
+                        raise ReadError(413, "docker_diagnostic_too_large")
+                if response.length:
+                    raise ValueError()
+            value = json.loads(data)
+            if not isinstance(value, dict):
+                raise ValueError()
+            return value
+        except TimeoutError:
+            raise ReadError(504, "docker_diagnostic_timeout") from None
+        except (OSError, ValueError, RecursionError, http.client.HTTPException):
+            raise ReadError(502, "docker_diagnostic_unavailable") from None
+
+def byte_counter(value):
+    return value if type(value) is int and 0 <= value < 2**64 else None
+
+def container_memory(sources, source_id):
+    raw = docker_diagnostic(sources, source_id, "memory").get("memory_stats")
+    if not isinstance(raw, dict):
+        raise ReadError(502, "container_memory_unavailable")
+    usage = byte_counter(raw.get("usage"))
+    if usage is None:
+        raise ReadError(502, "container_memory_unavailable")
+    counters = raw.get("stats")
+    counters = counters if isinstance(counters, dict) else {}
+    # Docker's CLI subtracts inactive file only if strictly below usage.
+    inactive = byte_counter(counters.get("total_inactive_file"))
+    if inactive is None or inactive >= usage:
+        inactive = byte_counter(counters.get("inactive_file"))
+    displayed = usage - inactive if inactive is not None and inactive < usage else usage
+    return {
+        "source_id": source_id,
+        "sampled_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "usage_bytes": usage, "docker_cli_usage_bytes": displayed,
+        "limit_bytes": byte_counter(raw.get("limit")),
+        "anon_bytes": byte_counter(counters.get("anon")),
+        "file_bytes": byte_counter(counters.get("file")),
+        "kernel_bytes": byte_counter(counters.get("kernel")),
+        "shmem_bytes": byte_counter(counters.get("shmem")),
+        "active_file_bytes": byte_counter(counters.get("active_file")),
+        "inactive_file_bytes": byte_counter(counters.get("inactive_file")),
+        "v1_total_rss_bytes": byte_counter(counters.get("total_rss")),
+        "v1_total_cache_bytes": byte_counter(counters.get("total_cache")),
+        "v1_total_inactive_file_bytes": byte_counter(counters.get("total_inactive_file")),
+    }
+
+def container_processes(sources, source_id, limit=20):
+    if type(limit) is not int or not 1 <= limit <= PROCESS_LIMIT_MAX:
+        raise ValueError()
+    raw = docker_diagnostic(sources, source_id, "processes")
+    titles, processes = raw.get("Titles"), raw.get("Processes")
+    if (not isinstance(titles, list) or len(titles) != 4
+            or not all(isinstance(title, str) for title in titles)
+            or [title.upper() for title in titles]
+            not in (["PID", "PPID", "RSS", "COMMAND"], ["PID", "PPID", "RSS", "COMM"])
+            or not isinstance(processes, list)):
+        raise ReadError(502, "container_processes_unavailable")
+    rows = []
+    for fields in processes:
+        if (not isinstance(fields, list) or len(fields) != 4
+                or not all(isinstance(field, str) for field in fields)
+                or not all(re.fullmatch(r"[0-9]{1,14}", field) for field in fields[:3])):
+            raise ReadError(502, "container_processes_unavailable")
+        pid, ppid, rss = map(int, fields[:3])
+        name = fields[3]
+        # A comm name is not argv; suppress freeform names rather than echoing them.
+        rows.append({"pid": pid, "ppid": ppid, "rss_bytes": rss * 1024,
+                     "comm": name if re.fullmatch(r"[A-Za-z0-9_.+:-]{1,32}", name) else None})
+    rows.sort(key=lambda row: (-row["rss_bytes"], row["pid"]))
+    return {"source_id": source_id, "processes": rows[:limit], "truncated": len(rows) > limit}
+
 INVENTORY_INPUT = {"limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100},
                    "offset": {"type": "integer", "minimum": 0, "maximum": MAX_OFFSET, "default": 0}}
 
 MCP_TOOLS = [
+    ("get_container_memory", "Read a Docker log source's container memory snapshot; unavailable counters are null.",
+     {"source_id": {"type": "string", "minLength": 1, "maxLength": 128}}, ["source_id"]),
+    ("list_container_processes", "List a Docker log source's largest processes by RSS. Names are comm only, not command lines.",
+     {"source_id": {"type": "string", "minLength": 1, "maxLength": 128},
+      "limit": {"type": "integer", "minimum": 1, "maximum": PROCESS_LIMIT_MAX, "default": 20}}, ["source_id"]),
     ("list_container_events", "List recent lifecycle events for an exact container name or full ID. Not an audit log.",
      {"container": {"type": "string", "minLength": 1, "maxLength": 128},
       "since_seconds": {"type": "integer", "minimum": 1, "maximum": 86400, "default": 3600},
@@ -521,6 +638,14 @@ def mcp_dispatch(method, params, server):
             if set(args) != {"container"}:
                 raise ValueError()
             out = {"container": container_details(args["container"])}
+        elif name == "get_container_memory":
+            if set(args) != {"source_id"}:
+                raise ValueError()
+            out = container_memory(server.sources, args["source_id"])
+        elif name == "list_container_processes":
+            if "source_id" not in args or set(args) - {"source_id", "limit"}:
+                raise ValueError()
+            out = container_processes(server.sources, args["source_id"], args.get("limit", 20))
         elif name == "list_log_sources":
             if args:
                 raise ValueError()
@@ -690,6 +815,15 @@ class Handler(BaseHTTPRequestHandler):
                 if query:
                     raise ValueError()
                 return self.respond(200, {"container": container_details(path.removeprefix("/v1/containers/"))})
+            diagnostics = re.fullmatch(r"/v1/sources/([a-zA-Z0-9_.-]+)/(memory|processes)", path)
+            if diagnostics:
+                source_id, kind = diagnostics.groups()
+                if kind == "memory":
+                    if query:
+                        raise ValueError()
+                    return self.respond(200, container_memory(self.server.sources, source_id))
+                options = inventory_query(query, ("limit",))
+                return self.respond(200, container_processes(self.server.sources, source_id, **options))
             if path == "/v1/sources" and not query:
                 return self.respond(200, {"sources": describe_sources(self.server.sources)})
             match = re.fullmatch(r"/v1/sources/([a-zA-Z0-9_.-]+)/lines", path)

@@ -1,11 +1,13 @@
 import http.client
 import json
 import os
+import socketserver
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import server
 
@@ -40,6 +42,95 @@ class LogApi(unittest.TestCase):
 
     def lines(self, name, params):
         return self.get(f"/v1/sources/{name}/lines?{params}")
+
+    def test_scoped_docker_memory_and_processes_over_http(self):
+        requests = []
+        token_like = "never return these arguments or environment"
+
+        class FakeEngine(http.server.BaseHTTPRequestHandler):
+            def do_GET(handler):
+                requests.append(handler.path)
+                path = urlsplit(handler.path)
+                if path.path == "/containers/allowed-container/stats":
+                    if parse_qs(path.query) != {"stream": ["false"], "one-shot": ["true"]}:
+                        return handler.send_error(400)
+                    result = {"memory_stats": {"usage": 2000, "limit": 4000, "stats": {
+                        "anon": 1000, "file": 800, "inactive_file": 700, "active_file": 100,
+                        "shmem": 0, "other": token_like}}, "env": token_like}
+                elif path.path == "/containers/allowed-container/top":
+                    if parse_qs(path.query) != {"ps_args": ["-o pid,ppid,rss,comm"]}:
+                        return handler.send_error(400)
+                    result = {"Titles": ["PID", "PPID", "RSS", "COMMAND"], "Processes": [
+                        ["10", "0", "7", "bash"], ["20", "10", "99", token_like],
+                        ["21", "10", "50", "ckbadger"]]}
+                else:
+                    return handler.send_error(404)
+                raw = json.dumps(result).encode()
+                handler.send_response(200)
+                handler.send_header("Content-Length", str(len(raw)))
+                handler.end_headers()
+                handler.wfile.write(raw)
+
+            def log_message(handler, *_args):
+                pass
+
+        # CI exercises the Unix socket against a real Docker daemon. This
+        # loopback fixture also works on hosts that sandbox Unix sockets.
+        daemon = socketserver.TCPServer(("127.0.0.1", 0), FakeEngine)
+        worker = threading.Thread(target=daemon.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        self.addCleanup(worker.join, 2)
+        self.addCleanup(daemon.server_close)
+        self.addCleanup(daemon.shutdown)
+        def fake_connection(_host, *, timeout):
+            return http.client.HTTPConnection(*daemon.server_address, timeout=timeout)
+
+        with patch.object(server, "DockerConnection", fake_connection):
+            for path, code in (
+                ("/v1/sources/allowed-container/memory", 404),
+                ("/v1/sources/file/processes", 404),
+                ("/v1/sources/docker/memory?container=other", 400),
+                ("/v1/sources/docker/processes?limit=101", 400),
+                ("/v1/sources/docker/processes?ps_args=aux", 400),
+            ):
+                self.assertEqual(self.get(path)[0], code)
+            self.assertEqual(self.get("/v1/sources/docker/memory", None)[0], 401)
+            self.assertEqual(requests, [])
+            status, mem = self.get("/v1/sources/docker/memory")
+            self.assertEqual(status, 200)
+            self.assertEqual((mem["usage_bytes"], mem["docker_cli_usage_bytes"],
+                              mem["anon_bytes"], mem["inactive_file_bytes"], mem["kernel_bytes"]),
+                             (2000, 1300, 1000, 700, None))
+            self.assertNotIn(token_like, json.dumps(mem))
+            result = server.mcp_dispatch("tools/call", {
+                "name": "list_container_processes", "arguments": {"source_id": "docker", "limit": 2},
+            }, self.sock)["structuredContent"]
+            self.assertEqual(result["processes"], [
+                {"pid": 20, "ppid": 10, "rss_bytes": 99 * 1024, "comm": None},
+                {"pid": 21, "ppid": 10, "rss_bytes": 50 * 1024, "comm": "ckbadger"},
+            ])
+            self.assertTrue(result["truncated"])
+            self.assertEqual(len(requests), 2)
+            with patch.object(server, "DIAGNOSTICS_MAX_BYTES", 8):
+                self.assertEqual(self.get("/v1/sources/docker/memory"),
+                                 (413, {"error": "docker_diagnostic_too_large"}))
+
+    def test_memory_v1_and_stopped_container(self):
+        with patch.object(server, "docker_diagnostic", return_value={"memory_stats": {
+            "usage": 500, "stats": {"total_rss": 250, "total_inactive_file": 200,
+                                    "inactive_file": 10, "anon": True}}}):
+            mem = server.container_memory(self.sock.sources, "docker")
+            self.assertEqual(mem["docker_cli_usage_bytes"], 300)
+            self.assertEqual(mem["v1_total_rss_bytes"], 250)
+            self.assertIsNone(mem["anon_bytes"])
+            self.assertIsNone(mem["limit_bytes"])
+        with patch.object(server, "docker_diagnostic", return_value={"memory_stats": {}}):
+            self.assertEqual(self.get("/v1/sources/docker/memory"),
+                             (502, {"error": "container_memory_unavailable"}))
+        with patch.object(server, "docker_diagnostic", return_value={
+            "Titles": ["PID", "PPID", "RSS", "ARGS"], "Processes": [["1", "0", "5", "private"]]}):
+            self.assertEqual(self.get("/v1/sources/docker/processes"),
+                             (502, {"error": "container_processes_unavailable"}))
 
     def test_auth_sources_and_unknown_id(self):
         self.assertEqual(self.get("/v1/sources", None)[0], 401)
@@ -246,7 +337,8 @@ fi
         self.assertEqual(self.mcp("notifications/initialized", use_path=True, notify=True), (202, None))
         tools = self.mcp("tools/list", use_path=True)[1]["result"]["tools"]
         self.assertEqual({t["name"] for t in tools}, {"get_system_metrics", "list_containers", "list_log_sources", "read_logs",
-                                                    "list_images", "list_networks", "get_container_details", "list_container_events"})
+                                                    "list_images", "list_networks", "get_container_details", "list_container_events",
+                                                    "get_container_memory", "list_container_processes"})
         self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in tools))
         sources = self.mcp("tools/call", {"name": "list_log_sources"}, use_path=True)[1]["result"]["structuredContent"]
         self.assertEqual(sources["sources"][0], {"id": "file", "kind": "file"})
